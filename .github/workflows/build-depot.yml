@@ -13,7 +13,6 @@ on:
     paths:
       - "Project.toml"
       - "Manifest.toml"
-      - "updepot.jl"
       - "prefetch_cuda_artifacts.jl"
       - "greml_gpu/**"
       - ".github/workflows/build-depot.yml"
@@ -21,6 +20,10 @@ on:
 jobs:
   build-depot:
     runs-on: ubuntu-latest
+    env:
+      JULIA_CPU_TARGET: generic
+      JULIA_DEPOT_PATH: ${{ github.workspace }}/offline_depot
+      JULIA_LOAD_PATH: "@:@stdlib"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -30,31 +33,46 @@ jobs:
         with:
           version: "1.12.2"
 
-      - name: Build offline depot
-        env:
-          JULIA_DEPOT_PATH: ${{ github.workspace }}/offline_depot
-        run: julia updepot.jl
-
-      - name: Precompile packages into the depot
-        env:
-          JULIA_DEPOT_PATH: ${{ github.workspace }}/offline_depot
-        run: julia --project=. -e 'using Pkg; Pkg.precompile()'
+      - name: Install locked CPU environment
+        run: julia --startup-file=no --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.precompile()'
 
       - name: Install locked GREML GPU environment
-        env:
-          JULIA_DEPOT_PATH: ${{ github.workspace }}/offline_depot
         run: |
-          julia --project=greml_gpu -e 'using Pkg; Pkg.instantiate(); Pkg.precompile()'
-          julia --project=greml_gpu prefetch_cuda_artifacts.jl
+          julia --startup-file=no --project=greml_gpu -e 'using Pkg; Pkg.instantiate(); Pkg.precompile()'
+          julia --startup-file=no --project=greml_gpu prefetch_cuda_artifacts.jl
+          git diff --exit-code -- Project.toml Manifest.toml greml_gpu/
 
-      - name: Zip offline depot
+      - name: Record build inputs and archive the depot
         run: |
-          cd offline_depot
-          zip -r ../offline_depot_linux.zip .
+          mkdir -p "$JULIA_DEPOT_PATH/build-info"
+          {
+            git rev-parse HEAD
+            julia --version
+            uname -sm
+            echo "JULIA_CPU_TARGET=$JULIA_CPU_TARGET"
+            sha256sum Project.toml Manifest.toml greml_gpu/{Project,Manifest,LocalPreferences}.toml
+          } > "$JULIA_DEPOT_PATH/build-info/release.txt"
+          cp Manifest.toml "$JULIA_DEPOT_PATH/build-info/cpu-manifest.toml"
+          cp greml_gpu/Manifest.toml "$JULIA_DEPOT_PATH/build-info/gpu-manifest.toml"
+          ls -1 "$JULIA_DEPOT_PATH/artifacts" > "$JULIA_DEPOT_PATH/build-info/artifacts.txt"
+          tar -czf offline_depot_linux.tar.gz -C "$JULIA_DEPOT_PATH" .
+
+      - name: Check the unpacked depot offline
+        env:
+          JULIA_PKG_OFFLINE: "true"
+          JULIA_DEPOT_PATH: ${{ runner.temp }}/unpacked-depot
+        run: |
+          mkdir "$JULIA_DEPOT_PATH"
+          tar -xzf offline_depot_linux.tar.gz -C "$JULIA_DEPOT_PATH"
+          for project in . greml_gpu; do
+            julia --startup-file=no --project="$project" -e 'using Pkg; Pkg.instantiate()'
+          done
+          julia --startup-file=no --project=greml_gpu prefetch_cuda_artifacts.jl --check
+          git diff --exit-code -- Project.toml Manifest.toml greml_gpu/
 
       - name: Upload offline depot artifact
         uses: actions/upload-artifact@v4
         with:
           name: offline_depot_linux
-          path: offline_depot_linux.zip
+          path: offline_depot_linux.tar.gz
           retention-days: 14
