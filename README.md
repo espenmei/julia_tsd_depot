@@ -1,157 +1,81 @@
 # Julia offline depot for Colossus / TSD
 
-Workflow for building a Linux-native Julia package depot on GitHub Actions
-and transferring it to an offline HPC cluster (e.g. Colossus/TSD).
+The [build workflow](.github/workflows/build-depot.yml) builds a **Linux x86_64**
+depot with Julia 1.12.2 (the Colossus module). Windows needs its own native
+depot; do not copy compiled caches or binary artifacts between platforms.
 
-## Why this is needed
+## Build a release
 
-Colossus has no internet access, so `Pkg.instantiate()` can't download
-packages/artifacts there directly. Building the depot on **Windows**
-does **not** work: package artifacts (binary libraries) and the
-precompile cache are OS/architecture-specific. A Windows-built depot
-copied to Linux causes mass "failed to precompile" errors. The depot
-must be built on a matching Linux x86_64 environment, which is what the
-GitHub Actions workflow in this repo does.
+The build inputs are the root [CPU lock](Manifest.toml) and the separate
+[GPU lock](greml_gpu/Manifest.toml). Update dependencies intentionally with Julia
+Pkg in the appropriate project, review the project and manifest changes, and
+commit them together. The release build instantiates these locks; it must not
+re-add packages, follow the latest git revision, or resolve new versions.
 
-Repo: https://github.com/espenmei/julia_tsd_depot
+Push changes to the build inputs or use **Run workflow** in GitHub Actions.
+The workflow precompiles for `JULIA_CPU_TARGET=generic`, not the runner's native
+CPU. The [GPU project](greml_gpu/Project.toml) declares both CUDA JLLs directly;
+its preferences select the runtime and compiler artifacts for CUDA 12.8 even
+on a driverless builder. The build downloads both artifacts, archives the depot
+with Linux symlinks intact, and checks a fresh extraction using only that depot.
+This is not a GPU execution test.
 
-## 1. Update package list (if needed)
+The depot contains `build-info/release.txt` (builder commit, Julia version,
+platform, CPU target and SHA-256 hashes of the environment files), both build
+manifests (including package tree hashes), and the installed artifact inventory.
+Compare each application's locked source trees against this release. Path
+dependencies, notably PeerGREML's patched `vendor/SnpArrays`, must travel
+with the application. The registered SnpArrays in the builder is not that fork.
 
-Edit `updepot.jl` (package list) and/or `Project.toml` in this folder.
-Commit and push to `main`:
+For a **Windows** depot, start with a new directory on a Windows build machine
+and instantiate the same locks natively. Set the depot *before* starting Julia;
+do not update the live depot in place. From this builder checkout:
 
 ```powershell
-git add Project.toml Manifest.toml updepot.jl greml_gpu prefetch_cuda_artifacts.jl .github/workflows/build-depot.yml
-git commit -m "Update package list"
-git push
+$env:JULIA_DEPOT_PATH = "C:\depots\greml-new"
+$env:JULIA_LOAD_PATH = "@;@stdlib"
+$env:JULIA_CPU_TARGET = "generic"
+foreach ($project in ".", "greml_gpu") {
+    julia --startup-file=no --project=$project -e 'using Pkg; Pkg.instantiate(); Pkg.precompile()'
+    if ($LASTEXITCODE -ne 0) { throw "Depot build failed for $project" }
+}
 ```
 
-Pushing changes to `Project.toml`, `Manifest.toml`, `updepot.jl`,
-`greml_gpu/`, `prefetch_cuda_artifacts.jl`, or the workflow file
-automatically triggers the build. You can also trigger it
-manually from the GitHub Actions tab ("Run workflow" button) without
-changing anything.
+In a new shell, set only this depot, `JULIA_LOAD_PATH=@;@stdlib` and
+`JULIA_PKG_OFFLINE=true`, then run the application's CPU smoke test before
+replacing the deployed Windows depot. The Linux GPU artifact check below is
+specific to the TSD build.
 
-## 2. Build the depot on GitHub Actions
+## Transfer and check
 
-- Go to https://github.com/espenmei/julia_tsd_depot/actions
-- Wait for the "Build offline Julia depot (Linux)" run to finish
-  (~10–15 minutes — it installs and precompiles all packages on an
-  Ubuntu runner with Julia 1.12.2, matching the Colossus module version).
-- Open the completed run, scroll to **Artifacts**, and download
-  `offline_depot_linux` (a zip, valid for 14 days after the run).
-
-> If you update the Julia version used on Colossus, update the
-> `version:` field in `.github/workflows/build-depot.yml` to match.
-
-## 3. Transfer the zip to Colossus
-
-Use `scp`/`sftp` or the TSD file import mechanism to copy the
-downloaded zip onto Colossus. The depot includes large CUDA artifacts;
-allow time and storage for the transfer and extraction.
-
-**Important**: GitHub always wraps a downloaded Actions artifact in an
-extra outer zip, even though the file inside already has the same
-name. So `offline_depot_linux.zip` as downloaded from the browser/API
-contains a single file, itself named `offline_depot_linux.zip` — the
-real depot archive. You must unzip twice.
-
-## 4. Unzip on Colossus
+Download the `offline_depot_linux` Actions artifact (retained for 14 days).
+The browser downloads an outer zip; the file **inside** it is
+`offline_depot_linux.tar.gz`. Transfer the tarball to TSD and extract it **on
+Linux into a new directory**, not on top of a previous release:
 
 ```bash
-# 1st unzip: unwraps GitHub's outer artifact zip
-unzip offline_depot_linux.zip
-
-# 2nd unzip: extracts the actual depot contents (can take several
-# minutes — Julia depots contain huge numbers of small files, which is
-# slow especially on networked HPC filesystems)
-unzip offline_depot_linux.zip -d offline_depot
-
-# optional cleanup: remove the leftover zip copied into offline_depot
-rm -f offline_depot/offline_depot_linux.zip
+mkdir offline_depot_release
+tar -xzf offline_depot_linux.tar.gz -C offline_depot_release
+export JULIA_DEPOT_PATH="$(realpath offline_depot_release)"
+export JULIA_LOAD_PATH='@:@stdlib'
+export JULIA_PKG_OFFLINE=true
+cat "$JULIA_DEPOT_PATH/build-info/release.txt"
 ```
 
-If `unzip` isn't available, use Python instead:
+Load the matching Julia module and, from the transferred PeerGREML package, run:
 
 ```bash
-python3 -c "import zipfile; zipfile.ZipFile('offline_depot_linux.zip').extractall('offline_depot')"
+bash tsd/setup_cpu.sh "$JULIA_DEPOT_PATH"
+sbatch tsd/run_social_gpu.sbatch
 ```
 
-### Sanity check after extraction
+The CPU setup instantiates offline, verifies the vendored fork, and fits a
+small simulated model. On `accel`, the GPU job must see runtime 12.8, load the
+extension, and pass the GPU product and fit checks. Inspect Slurm stdout and
+stderr for CPU-feature warnings as well as failures. Do not select a runtime
+by rewriting project preferences from each batch job.
 
-```bash
-du -sh offline_depot
-ls offline_depot
-# expect: artifacts  clones  compiled  logs  packages  registries  scratchspaces
-```
-
-If `offline_depot` looks tiny or is missing `packages`/`artifacts`, you
-likely only did the first unzip — repeat step 4.
-
-### Find the extracted depot directory
-
-The path to use is the `offline_depot` directory created by the second
-unzip, not necessarily one of the default paths printed by Julia. From the
-TSD shell, find it with:
-
-```bash
-find "$HOME" -maxdepth 5 -type d -name offline_depot -print
-```
-
-Use the full path printed by this command as `JULIA_DEPOT_PATH`. For example,
-if the result is `/cluster/home/username/TSD/offline_depot`:
-
-```bash
-export JULIA_DEPOT_PATH=/cluster/home/username/TSD/offline_depot
-```
-
-## 5. Use the depot offline
-
-```bash
-export JULIA_DEPOT_PATH=/path/to/offline_depot
-export JULIA_PKG_OFFLINE=true   # forces Pkg to never touch the network
-
-julia --project=/path/to/your/project -e 'using Pkg; Pkg.instantiate()'
-```
-
-`JULIA_PKG_OFFLINE=true` makes Pkg fail fast with a clear error if
-anything is missing from the depot, instead of silently trying (and
-timing out) on network access.
-
-Do **not** run `Pkg.update()` offline — it always needs network access
-to refresh the registry. Only `instantiate()`/`precompile()` are
-needed, and everything required should already be present in the
-depot.
-
-## GREML GPU test
-
-The workflow also instantiates the separate locked `greml_gpu` environment,
-whose dependency versions and tree hashes match the GREML GPU test bundle.
-This keeps the existing depot project separate. `SnpArrays` in this depot
-environment is the registered 0.3.23 release: the GPU test bundle supplies
-its own patched SnpArrays source and must be transferred separately.
-
-The workflow explicitly downloads the Linux x86_64 CUDA **12.8** runtime and
-compiler artifacts. Building without a GPU does not test the actual driver,
-GPU compilation, or all possible lazy artifacts. A compatible NVIDIA driver
-and working GPU node are still required.
-
-After extracting both the depot and the GPU test bundle, load the intended
-Julia module and set `JULIA_DEPOT_PATH` and `JULIA_PKG_OFFLINE` as above.
-From the extracted GPU test directory, configure that project to select the
-same CUDA artifacts, then instantiate:
-
-```bash
-julia --startup-file=no --project=gpu -e 'using CUDA; CUDA.set_runtime_version!(v"12.8"; local_toolkit=false)'
-julia --startup-file=no --project=gpu -e 'using Pkg; Pkg.instantiate()'
-sbatch tsd/run_gpu.sbatch
-```
-
-The first command writes CUDA preferences into the **test project**; restart
-Julia before using them, as shown above. Do not copy the depot's GPU manifest
-over the test manifest: the latter points at the patched local SnpArrays.
-The test manifest was resolved with Julia 1.12.5; offline instantiation and
-the CPU product tests have also been checked on Linux with Julia 1.12.2.
-This did not test a GPU or the TSD system. Verify the target Julia version and
-offline instantiation before submitting, and check both Slurm output files if
-the GPU test fails.
+Applications outside the package (including the TSD pipeline or any retained
+v1 scripts) need their own offline smoke checks before switching production
+jobs to this release. Test under a clean account without a personal fallback
+depot; a successful fit using another account's packages is not a release test.
